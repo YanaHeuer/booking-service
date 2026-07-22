@@ -67,6 +67,11 @@ API on `http://localhost:8000`, docs at `/docs`.
 
 ```bash
 pip install -r requirements.txt
+
+# one-time: the docker-compose `db` service only creates the `booking`
+# database, so the test database needs to be created manually
+docker compose exec db psql -U booking -d booking -c "CREATE DATABASE booking_test;"
+
 pytest -v
 ```
 
