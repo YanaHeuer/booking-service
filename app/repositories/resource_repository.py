@@ -10,39 +10,34 @@ class ResourceRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
 
-    async def create(self, name: str, description: str | None, capacity: int) -> Resource:
-        resource = Resource(name=name, description=description, capacity=capacity)
+    def add(self, resource: Resource) -> None:
         self.session.add(resource)
-        await self.session.flush()
-        return resource
 
-    async def get_by_id(self, resource_id: uuid.UUID) -> Resource | None:
+    async def get(self, resource_id: uuid.UUID) -> Resource | None:
         return await self.session.get(Resource, resource_id)
 
-    async def list_paginated(
-        self, page: int, page_size: int, only_active: bool = True
-    ) -> tuple[list[Resource], int]:
-        base_stmt = select(Resource)
-        count_stmt = select(func.count()).select_from(Resource)
+    async def get_for_booking(self, resource_id: uuid.UUID) -> Resource | None:
+        """Lock the row (FOR NO KEY UPDATE) until the transaction ends.
 
-        if only_active:
-            base_stmt = base_stmt.where(Resource.is_active.is_(True))
-            count_stmt = count_stmt.where(Resource.is_active.is_(True))
+        Serializes bookings of one resource, and also serializes them against
+        deactivation, which updates the same row.
+        """
+        stmt = (
+            select(Resource)
+            .where(Resource.id == resource_id)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
+        )
+        return await self.session.scalar(stmt)
 
-        total = (await self.session.execute(count_stmt)).scalar_one()
-
-        stmt = base_stmt.order_by(Resource.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
-        result = await self.session.execute(stmt)
-        return list(result.scalars().all()), total
-
-    async def update(self, resource: Resource, **fields) -> Resource:
-        for key, value in fields.items():
-            if value is not None:
-                setattr(resource, key, value)
-        await self.session.flush()
-        return resource
-
-    async def delete(self, resource: Resource) -> None:
-        """Soft delete: keep historical bookings intact, just deactivate."""
-        resource.is_active = False
-        await self.session.flush()
+    async def list_active(self, limit: int, offset: int) -> tuple[list[Resource], int]:
+        active = Resource.is_active.is_(True)
+        total = await self.session.scalar(select(func.count()).select_from(Resource).where(active))
+        stmt = (
+            select(Resource)
+            .where(active)
+            .order_by(Resource.created_at.desc(), Resource.id)  # id: stable paging on ties
+            .limit(limit)
+            .offset(offset)
+        )
+        return list(await self.session.scalars(stmt)), total or 0

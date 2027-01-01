@@ -5,16 +5,17 @@ Revises:
 Create Date: 2026-07-03
 
 """
-from typing import Sequence, Union
+
+from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "0001_initial"
-down_revision: Union[str, None] = None
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | None = None
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 user_role_enum = postgresql.ENUM("ADMIN", "USER", name="userrole", create_type=False)
 booking_status_enum = postgresql.ENUM(

@@ -10,14 +10,15 @@ Revision ID: 0002_range_exclude_constraint
 Revises: 0001_initial
 Create Date: 2026-07-08
 """
-from typing import Sequence, Union
+
+from collections.abc import Sequence
 
 from alembic import op
 
 revision: str = "0002_range_exclude_constraint"
-down_revision: Union[str, None] = "0001_initial"
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | None = "0001_initial"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
@@ -41,5 +42,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_constraint("ex_booking_no_overlap", "bookings", type_="exclude")
+    # Alembic's drop_constraint has no "exclude" type.
+    op.execute("ALTER TABLE bookings DROP CONSTRAINT ex_booking_no_overlap")
     op.create_unique_constraint("uq_resource_start_time", "bookings", ["resource_id", "start_time"])

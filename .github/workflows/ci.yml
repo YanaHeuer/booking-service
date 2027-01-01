@@ -6,10 +6,12 @@ on:
   pull_request:
     branches: [main]
 
-jobs:
-  lint-and-test:
-    runs-on: ubuntu-latest
+permissions:
+  contents: read
 
+jobs:
+  test:
+    runs-on: ubuntu-latest
     services:
       postgres:
         image: postgres:16
@@ -24,40 +26,29 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-
-      redis:
-        image: redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-
     env:
       DATABASE_URL: postgresql+asyncpg://booking:booking@localhost:5432/booking_test
-      REDIS_URL: redis://localhost:6379/0
-      SECRET_KEY: ci-test-secret-key
-
+      SECRET_KEY: ci-only-secret-key-not-used-anywhere-else
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: "pip"
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Lint (ruff)
-        run: ruff check .
-
-      - name: Run migrations
-        run: alembic upgrade head
-
-      - name: Run tests
-        run: pytest -v
+          cache: pip
+      - run: pip install --require-hashes -r requirements.lock
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: pip-audit -r requirements.lock
+      - run: pytest
+      - name: Models match migrations
+        run: alembic check
+      - name: Migrations are reversible
+        run: alembic downgrade base && alembic upgrade head
+      - name: Image builds
+        run: docker build .
+      - name: Production compose file is valid
+        run: docker compose -f compose.prod.yml config --quiet
+        env:
+          DOMAIN: example.com
+          POSTGRES_PASSWORD: ci

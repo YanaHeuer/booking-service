@@ -1,12 +1,11 @@
 import uuid
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.errors import NotFoundError
+from app.models.models import Resource
 from app.repositories.resource_repository import ResourceRepository
-
-
-class ResourceNotFoundError(Exception):
-    """Raised when a resource_id doesn't match any existing resource."""
 
 
 class ResourceService:
@@ -14,27 +13,28 @@ class ResourceService:
         self.session = session
         self.repo = ResourceRepository(session)
 
-    async def create_resource(self, name: str, description: str | None, capacity: int):
-        resource = await self.repo.create(name, description, capacity)
+    async def create(self, name: str, description: str | None, capacity: int) -> Resource:
+        resource = Resource(name=name, description=description, capacity=capacity)
+        self.repo.add(resource)
         await self.session.commit()
         return resource
 
-    async def get_resource_or_raise(self, resource_id: uuid.UUID):
-        resource = await self.repo.get_by_id(resource_id)
+    async def get(self, resource_id: uuid.UUID) -> Resource:
+        resource = await self.repo.get(resource_id)
         if resource is None:
-            raise ResourceNotFoundError(f"Resource {resource_id} not found")
+            raise NotFoundError(f"Resource {resource_id} not found")
         return resource
 
-    async def list_resources(self, page: int, page_size: int):
-        return await self.repo.list_paginated(page=page, page_size=page_size)
+    async def list_active(self, page: int, page_size: int) -> tuple[list[Resource], int]:
+        return await self.repo.list_active(limit=page_size, offset=(page - 1) * page_size)
 
-    async def update_resource(self, resource_id: uuid.UUID, **fields):
-        resource = await self.get_resource_or_raise(resource_id)
-        resource = await self.repo.update(resource, **fields)
+    async def update(self, resource_id: uuid.UUID, changes: dict[str, Any]) -> Resource:
+        resource = await self.get(resource_id)
+        for field, value in changes.items():
+            setattr(resource, field, value)
         await self.session.commit()
         return resource
 
-    async def deactivate_resource(self, resource_id: uuid.UUID) -> None:
-        resource = await self.get_resource_or_raise(resource_id)
-        await self.repo.delete(resource)
-        await self.session.commit()
+    async def deactivate(self, resource_id: uuid.UUID) -> None:
+        """Soft delete: booking history stays intact."""
+        await self.update(resource_id, {"is_active": False})
