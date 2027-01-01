@@ -1,58 +1,58 @@
-from datetime import datetime, timedelta, timezone
+import asyncio
+import uuid
+from datetime import UTC, datetime, timedelta
 
-from fastapi import Depends, HTTPException, status
-from fastapi.security import OAuth2PasswordBearer
-from jose import JWTError, jwt
-from passlib.context import CryptContext
-from sqlalchemy.ext.asyncio import AsyncSession
+import bcrypt
+import jwt
 
 from app.core.config import settings
-from app.db.session import get_db
-from app.models.models import User
+from app.core.errors import InvalidCredentialsError
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
-
-
-def hash_password(password: str) -> str:
-    return pwd_context.hash(password)
+ALGORITHM = "HS256"
+BCRYPT_MAX_BYTES = 72
 
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return pwd_context.verify(plain_password, hashed_password)
+def _hash(password: str) -> str:
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
 
 
-def create_access_token(subject: str, expires_delta: timedelta | None = None) -> str:
-    expire = datetime.now(timezone.utc) + (
-        expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    )
-    to_encode = {"sub": subject, "exp": expire}
-    return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+def _verify(password: str, hashed: str) -> bool:
+    # Anything past 72 bytes was ignored by the previous passlib setup as well.
+    return bcrypt.checkpw(password.encode()[:BCRYPT_MAX_BYTES], hashed.encode())
 
 
-async def get_current_user(
-    token: str = Depends(oauth2_scheme), db: AsyncSession = Depends(get_db)
-) -> User:
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate credentials",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
+# Compared against when the user doesn't exist, so timing doesn't reveal which emails do.
+_DUMMY_HASH = _hash("not-a-real-password")
+
+
+# bcrypt is deliberately slow CPU work: keep it off the event loop.
+async def hash_password(password: str) -> str:
+    return await asyncio.to_thread(_hash, password)
+
+
+async def verify_password(password: str, hashed: str | None) -> bool:
+    matches = await asyncio.to_thread(_verify, password, hashed or _DUMMY_HASH)
+    return matches and hashed is not None
+
+
+def create_access_token(user_id: uuid.UUID) -> str:
+    now = datetime.now(UTC)
+    claims = {
+        "sub": str(user_id),
+        "iat": now,
+        "exp": now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
+    }
+    return jwt.encode(claims, settings.SECRET_KEY.get_secret_value(), algorithm=ALGORITHM)
+
+
+def decode_access_token(token: str) -> uuid.UUID:
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        user_id: str | None = payload.get("sub")
-        if user_id is None:
-            raise credentials_exception
-    except JWTError as exc:
-        raise credentials_exception from exc
-
-    user = await db.get(User, user_id)
-    if user is None:
-        raise credentials_exception
-    return user
-
-
-async def require_admin(current_user: User = Depends(get_current_user)) -> User:
-    if current_user.role != "admin":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin privileges required")
-    return current_user
+        claims = jwt.decode(
+            token,
+            settings.SECRET_KEY.get_secret_value(),
+            algorithms=[ALGORITHM],
+            options={"require": ["sub", "exp"]},
+        )
+        return uuid.UUID(claims["sub"])
+    except (jwt.InvalidTokenError, ValueError) as exc:
+        raise InvalidCredentialsError("Could not validate credentials") from exc

@@ -1,80 +1,96 @@
+import asyncio
+import os
+import subprocess
+import sys
 import uuid
-import app.core.lock as lock_module
+from datetime import UTC, datetime, timedelta
 
-import pytest_asyncio
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.orm import sessionmaker
+# Must be set before the app is imported: settings are read at import time.
+os.environ["DATABASE_URL"] = os.environ.get(
+    "TEST_DATABASE_URL", "postgresql+asyncpg://booking:booking@localhost:5432/booking_test"
+)
+os.environ["SECRET_KEY"] = "test-only-secret-key-at-least-32-chars"
+os.environ["DEBUG"] = "false"
 
-from app.core.security import hash_password
-from app.db.session import Base
-from app.models.models import Resource, User, UserRole
+import asyncpg
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import make_url, text
 
-TEST_DATABASE_URL = "postgresql+asyncpg://booking:booking@localhost:5432/booking_test"
+from app.db.session import SessionFactory, engine
+from app.main import app
+from app.models.models import UserRole
+from app.services.auth_service import AuthService
+
+PASSWORD = "correct-horse-battery"
 
 
-@pytest_asyncio.fixture
-async def db_engine():
-    engine = create_async_engine(TEST_DATABASE_URL)
+async def _ensure_database() -> None:
+    url = make_url(os.environ["DATABASE_URL"])
+    assert url.database.endswith("_test"), "tests truncate tables: use a *_test database"
+    dsn = url.set(drivername="postgresql", database="postgres")
+    conn = await asyncpg.connect(dsn.render_as_string(hide_password=False))
+    try:
+        if not await conn.fetchval("SELECT 1 FROM pg_database WHERE datname=$1", url.database):
+            await conn.execute(f'CREATE DATABASE "{url.database}"')
+    finally:
+        await conn.close()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def schema():
+    asyncio.run(_ensure_database())
+    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True)
+
+
+@pytest.fixture(autouse=True)
+async def clean_db():
     async with engine.begin() as conn:
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS btree_gist"))
-        await conn.run_sync(Base.metadata.create_all)
-
-    yield engine
-
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
-    await engine.dispose()
-
-@pytest_asyncio.fixture
-async def session_factory(db_engine):
-    """
-    Returns a callable that opens a brand new AsyncSession on its own
-    connection each time it's called. Tests that simulate two concurrent
-    *requests* (e.g. the double-booking race test) should use this instead
-    of sharing a single db_session, since AsyncSession isn't safe to use
-    concurrently from more than one coroutine at a time - two real HTTP
-    requests would each get their own session/connection anyway.
-    """
-    session_maker = sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
-
-    def _make_session() -> AsyncSession:
-        return session_maker()
-
-    return _make_session
+        await conn.execute(text("TRUNCATE bookings, resources, users, refresh_tokens, rate_limits"))
 
 
-@pytest_asyncio.fixture
-async def db_session(session_factory):
-    async with session_factory() as session:
-        yield session
+@pytest.fixture
+async def client():
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        yield c
 
 
-@pytest_asyncio.fixture
-async def test_user(db_session: AsyncSession) -> User:
-    user = User(
-        id=uuid.uuid4(),
-        email="tester@example.com",
-        hashed_password=hash_password("testpass123"),
-        role=UserRole.USER,
+async def _headers(client: AsyncClient, role: UserRole) -> dict[str, str]:
+    email = f"{uuid.uuid4().hex}@example.com"
+    async with SessionFactory() as session:
+        await AuthService(session).register(email, PASSWORD, role)
+    response = await client.post(
+        "/api/v1/auth/login", data={"username": email, "password": PASSWORD}
     )
-    db_session.add(user)
-    await db_session.commit()
-    return user
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 
-@pytest_asyncio.fixture
-async def test_resource(db_session: AsyncSession) -> Resource:
-    resource = Resource(id=uuid.uuid4(), name="Meeting Room A", capacity=4)
-    db_session.add(resource)
-    await db_session.commit()
-    return resource
+@pytest.fixture
+async def admin(client):
+    return await _headers(client, UserRole.ADMIN)
 
 
-@pytest_asyncio.fixture(autouse=True)
-async def _reset_redis_client():
-    lock_module._redis_client = None
-    yield
-    if lock_module._redis_client is not None:
-        await lock_module._redis_client.aclose()
-        lock_module._redis_client = None
+@pytest.fixture
+async def user(client):
+    return await _headers(client, UserRole.USER)
+
+
+@pytest.fixture
+async def other_user(client):
+    return await _headers(client, UserRole.USER)
+
+
+@pytest.fixture
+async def room(client, admin) -> str:
+    response = await client.post("/api/v1/resources", json={"name": "Room A"}, headers=admin)
+    return response.json()["id"]
+
+
+def slot(resource_id: str, start_hours: float, duration_hours: float = 1) -> dict[str, str]:
+    base = datetime.now(UTC).replace(microsecond=0) + timedelta(days=1)
+    start = base + timedelta(hours=start_hours)
+    return {
+        "resource_id": resource_id,
+        "start_time": start.isoformat(),
+        "end_time": (start + timedelta(hours=duration_hours)).isoformat(),
+    }

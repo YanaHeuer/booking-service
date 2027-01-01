@@ -1,0 +1,94 @@
+name: booking-prod
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-app: &app
+  build: .
+  image: booking-service:${VERSION:-latest}
+  logging: *logging
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  environment:
+    DATABASE_URL: postgresql+asyncpg://booking:${POSTGRES_PASSWORD:?required}@db:5432/booking
+    SECRET_KEY: ${SECRET_KEY:?required}
+    CORS_ORIGINS: ${CORS_ORIGINS:-[]}
+    # Safe only because the api port is not published: Caddy is the way in.
+    FORWARDED_ALLOW_IPS: "*"
+
+x-pg-client: &pg-client
+  PGHOST: db
+  PGUSER: booking
+  PGDATABASE: booking
+  PGPASSWORD: ${POSTGRES_PASSWORD:?required}
+
+services:
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      DOMAIN: ${DOMAIN:?required}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      api:
+        condition: service_healthy
+
+  migrate:
+    <<: *app
+    command: alembic upgrade head
+    healthcheck:
+      disable: true
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 512m
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      POSTGRES_USER: booking
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
+      POSTGRES_DB: booking
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U booking -d booking"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment: *pg-client
+    entrypoint: ["sh", "/scripts/backup.sh"]
+    volumes:
+      - ./deploy:/scripts:ro
+      - ./backups:/backups
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  postgres_data:
+  caddy_data:

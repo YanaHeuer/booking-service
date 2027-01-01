@@ -1,23 +1,15 @@
 import uuid
-from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 from app.models.models import BookingStatus
 
 
 class BookingCreate(BaseModel):
     resource_id: uuid.UUID
-    start_time: datetime
-    end_time: datetime
-
-    @field_validator("end_time")
-    @classmethod
-    def end_after_start(cls, end_time: datetime, info) -> datetime:
-        start_time = info.data.get("start_time")
-        if start_time and end_time <= start_time:
-            raise ValueError("end_time must be after start_time")
-        return end_time
+    # Timezone is mandatory: "10:00" without an offset is ambiguous.
+    start_time: AwareDatetime
+    end_time: AwareDatetime
 
 
 class BookingRead(BaseModel):
@@ -25,8 +17,8 @@ class BookingRead(BaseModel):
 
     id: uuid.UUID
     resource_id: uuid.UUID
-    user_id: uuid.UUID
-    start_time: datetime
-    end_time: datetime
+    user_id: uuid.UUID | None  # hidden for other people's bookings
+    start_time: AwareDatetime
+    end_time: AwareDatetime
     status: BookingStatus
-    created_at: datetime
+    created_at: AwareDatetime
